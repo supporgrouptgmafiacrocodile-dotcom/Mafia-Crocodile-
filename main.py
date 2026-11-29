@@ -1,4 +1,4 @@
-import json
+хimport json
 import os
 import re
 import threading
@@ -126,7 +126,7 @@ def is_target_group(message):
 
 
 TIME_UNIT_REGEX = re.compile(
-    r"\b(\d+)\s*(секунд(?:а|ы|у)?|сек\.?|мину(?:та|ты|т|у)?|мин\.?|час(?:а|ов)?|ч\.?|год(?:а)?|лет)\b",
+    r"(?<!\d)(\d+)\s*(секунд[ауы]?|сек\.?|мину[ттыау]?|минут[ауы]?|мин\.?|час[аоов]?|ч\.?|год[аоов]?|лет)(?![А-Яа-яЁёA-Za-z0-9_])",
     flags=re.IGNORECASE | re.UNICODE,
 )
 
