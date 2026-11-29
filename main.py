@@ -6,41 +6,23 @@ import time
 import telebot
 from telebot.types import ChatPermissions
 
-# 1. На хостинге задай переменную окружения с именем TOKEN_BOT и значением токена.
-# 2. Либо впиши токен напрямую в FALLBACK_TOKEN ниже (для быстрого запуска/теста).
-FALLBACK_TOKEN = ""
-
-env_token = (os.environ.get("TOKEN_BOT") or "").strip()
-fallback_token = (FALLBACK_TOKEN or "").strip()
-
-if fallback_token == "ТВОЙ_ТОКЕН_ЗДЕСЬ":
-  fallback_token = ""
-
-print(
-    f"[DEBUG] TOKEN_BOT из env найден: {bool(env_token)} (длина: {len(env_token)})"
-)
-print(
-    f"[DEBUG] FALLBACK_TOKEN задан: {bool(fallback_token)} (длина: {len(fallback_token)})"
-)
-
-TOKEN = env_token or fallback_token
+TOKEN = "ТВОЙ_ТОКЕН_ЗДЕСЬ"
 TARGET_GROUP = "@chat_mafia_lol"
+MAX_AGE = 122
 
-if not TOKEN:
-  raise RuntimeError(
-      "Токен не найден! Проверь:\n"
-      "1) В настройках Environment сервиса ключ называется точно TOKEN_BOT (без пробелов), а в значении стоит сам токен.\n"
-      "2) После сохранения Environment нажми Restart / Redeploy.\n"
-      "3) Или впиши токен в FALLBACK_TOKEN в main.py."
-  )
+if not TOKEN or TOKEN == "ТВОЙ_ТОКЕН_ЗДЕСЬ":
+  raise ValueError("Вставь токен бота в переменную TOKEN!")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 USERS_FILE = os.path.join(BASE_DIR, "users_db.json")
 MUTES_FILE = os.path.join(BASE_DIR, "active_mutes.json")
+WARNS_FILE = os.path.join(BASE_DIR, "warns_db.json")
+PROFILES_FILE = os.path.join(BASE_DIR, "profiles_db.json")
 
 bot = telebot.TeleBot(TOKEN)
 group_started = False
 state_lock = threading.Lock()
+stop_event = threading.Event()
 
 
 def load_json(filename, default):
@@ -63,6 +45,8 @@ def save_json(filename, data):
 
 users_db = load_json(USERS_FILE, {})
 active_mutes = load_json(MUTES_FILE, [])
+warns_db = load_json(WARNS_FILE, {})
+profiles_db = load_json(PROFILES_FILE, {})
 
 
 def clean_name_text(text):
@@ -78,15 +62,16 @@ def remember_user(user):
   uid = str(user.id)
   raw_name = user.first_name or ""
   cleaned_name = clean_name_text(raw_name)
-  username = (user.username or "").lower()
+  raw_username = user.username or ""
+  username_lower = raw_username.lower()
 
   with state_lock:
     users_db[uid] = {
         "id": user.id,
-        "username": user.username or "",
+        "username": raw_username,
         "first_name": raw_name,
         "clean_name": cleaned_name,
-        "username_lower": username,
+        "username_lower": username_lower,
     }
     save_json(USERS_FILE, users_db)
 
@@ -115,13 +100,45 @@ def format_user_mention(user_id, username="", first_name=""):
   return f"ID: {user_id}"
 
 
-def is_admin(chat_id, user_id):
+def format_user_profile(uid, info):
+  uid_str = str(uid)
+  fname = info.get("first_name") or "без имени"
+  uname = info.get("username") or ""
+  u_str = f"@{uname}" if uname else "не указан"
+
+  with state_lock:
+    prof = dict(profiles_db.get(uid_str, {}))
+    warns_count = len(warns_db.get(uid_str, []))
+
+  gender_str = prof.get("пол") or "не указан"
+  age_str = prof.get("возраст") or "не указан"
+
+  return (
+      f"🪪 Профиль:\n"
+      f"Имя: {fname}\n"
+      f"Ник (@username): {u_str}\n"
+      f"ID: {uid}\n"
+      f"Пол: {gender_str}\n"
+      f"Возраст: {age_str}\n"
+      f"Варнов: {warns_count}/3"
+  )
+
+
+def get_member_status(chat_id, user_id):
   try:
     member = bot.get_chat_member(chat_id, user_id)
-    return member.status in ["administrator", "creator"]
+    return member.status
   except Exception as e:
-    print(f"Ошибка проверки админа: {e}")
-    return False
+    print(f"Ошибка проверки статуса участника: {e}")
+    return None
+
+
+def is_admin(chat_id, user_id):
+  return get_member_status(chat_id, user_id) in ["administrator", "creator"]
+
+
+def is_owner(chat_id, user_id):
+  return get_member_status(chat_id, user_id) == "creator"
 
 
 def is_target_group(message):
@@ -168,6 +185,8 @@ def parse_duration_and_rest(text_line):
         else ("час" if amount % 10 == 1 else "часа")
     )
   else:
+    if amount > MAX_AGE:
+      amount = MAX_AGE
     seconds = amount * 365 * 24 * 3600
     unit_label = (
         "лет"
@@ -243,7 +262,7 @@ def unmute_user_action(chat_id, user_id):
 
 
 def mute_watcher_loop():
-  while True:
+  while not stop_event.is_set():
     now = int(time.time())
     to_notify = []
     with state_lock:
@@ -258,6 +277,8 @@ def mute_watcher_loop():
         save_json(MUTES_FILE, active_mutes)
 
     for item in to_notify:
+      if stop_event.is_set():
+        return
       try:
         unmute_user_action(item["chat_id"], item["user_id"])
       except Exception:
@@ -270,14 +291,158 @@ def mute_watcher_loop():
       except Exception:
         pass
 
-    time.sleep(2)
+    stop_event.wait(2)
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(re.match(r"^/start(?:@\w+)?$", m.text.strip(), flags=re.IGNORECASE)),
+def apply_timed_mute(chat_id, target_id, target_mention, seconds, duration_text):
+  tg_until = int(time.time()) + min(max(seconds, 30), 366 * 24 * 3600)
+  bot.restrict_chat_member(
+      chat_id,
+      target_id,
+      until_date=tg_until,
+      permissions=ChatPermissions(can_send_messages=False),
+  )
+  unmute_at = int(time.time()) + seconds
+  with state_lock:
+    active_mutes[:] = [
+        x
+        for x in active_mutes
+        if not (x["chat_id"] == chat_id and x["user_id"] == target_id)
+    ]
+    active_mutes.append({
+        "chat_id": chat_id,
+        "user_id": target_id,
+        "user_label": target_mention,
+        "unmute_at": unmute_at,
+        "duration_text": duration_text,
+    })
+    save_json(MUTES_FILE, active_mutes)
+
+
+STRICT_FIELD_PATTERN = re.compile(
+    r"^(?:/?)(пол|возраст)(?:\s+(.*))?$",
+    flags=re.IGNORECASE | re.DOTALL,
 )
+ALLOWED_GENDERS = {"мужчина", "девушка", "гермафродит", "интерсекс"}
+GENDER_REJECT_TEXT = (
+    "извините, но мы принимаем только"
+    " мужчина/девушка/гермафродит/интерсекс"
+)
+AGE_REJECT_TEXT = (
+    "нельзя поставить такое сообщение. Только цифра, число/подросток"
+)
+
+
+def validate_field_value(field_word, raw_value):
+  field = field_word.lower()
+  val = (raw_value or "").strip()
+
+  if field == "пол":
+    if val.lower() in ALLOWED_GENDERS:
+      return True, val.lower(), None
+    return False, None, GENDER_REJECT_TEXT
+
+  if field == "возраст":
+    if not val:
+      return False, None, AGE_REJECT_TEXT
+    if re.fullmatch(r"\d+", val):
+      if int(val) <= MAX_AGE:
+        return True, val, None
+      return False, None, AGE_REJECT_TEXT
+    if val.lower() == "подросток":
+      return True, "подросток", None
+    return False, None, AGE_REJECT_TEXT
+
+  return False, None, AGE_REJECT_TEXT
+
+
+def is_cmd_start(m):
+  return bool(m.text) and bool(
+      re.match(
+          r"^/?(?:start|старт)(?:@\w+)?$", m.text.strip(), flags=re.IGNORECASE
+      )
+  )
+
+
+def is_cmd_commands(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?команды(?:@\w+)?$", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_who_am_i(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?кто\s+я$", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_warns(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?варны(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_unwarn(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?сняварн(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_warn(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?варн(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_members_list(m):
+  return bool(m.text) and bool(
+      re.match(
+          r"^/?(?:список\s+участников|списокучастников)(?:@\w+)?$",
+          m.text.strip(),
+          flags=re.IGNORECASE,
+      )
+  )
+
+
+def is_cmd_find_id(m):
+  return bool(m.text) and bool(
+      re.match(
+          r"^/?поискайди(?:@\w+)?(?:\s+.*)?$",
+          m.text.strip(),
+          flags=re.IGNORECASE | re.DOTALL,
+      )
+  )
+
+
+def is_cmd_mute(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?мут(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_unmute(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?размут(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_ban(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?бан(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_unban(m):
+  return bool(m.text) and bool(
+      re.match(r"^/?разбан(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
+  )
+
+
+def is_cmd_strict_field(m):
+  return bool(m.text) and bool(STRICT_FIELD_PATTERN.match(m.text.strip()))
+
+
+@bot.message_handler(content_types=["text"], func=is_cmd_start)
 def handle_start(message):
   global group_started
   log_message(message)
@@ -308,40 +473,226 @@ def handle_start(message):
       )
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(
-        re.match(r"^/команды(?:@\w+)?$", m.text.strip(), flags=re.IGNORECASE)
-    ),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_commands)
 def handle_commands(message):
   log_message(message)
   text = (
-      "📋 Список команд администратора (регистр не важен):\n\n"
-      "• /мут [время] [@username / ID / ответ]\n"
+      "📋 Список команд (регистр и / не обязательны):\n\n"
+      "• пол [мужчина/девушка/гермафродит/интерсекс] — задать пол\n"
+      "• возраст [0-122 / подросток] — задать возраст\n"
+      "• кто я — узнать свой ID, статус, варны, пол и возраст\n"
+      "• список участников — показать сохранённый список участников\n\n"
+      "• мут [время] [@username / ID / ответ]\n"
       "  На второй строке можно указать причину.\n"
       "  Без времени — мут навсегда.\n\n"
-      "• /размут [@username / ID / ответ] — снять мут\n\n"
-      "• /бан [время] [@username / ID / ответ] — бан (без времени — навсегда)\n"
+      "• размут [@username / ID / ответ] — снять мут\n\n"
+      "• бан [время] [@username / ID / ответ] — бан (без времени — навсегда)\n"
       "  На второй строке можно указать причину.\n\n"
-      "• /разбан [@username / ID / ответ] — разбан\n\n"
-      "• /поискайди(БЕТА ТЕСТ!) имя — найти ID пользователя по похожему имени"
+      "• разбан [@username / ID / ответ] — разбан\n\n"
+      "• варн [@username / ID / ответ] — выдать варн (3 варна = мут на 1 час)\n"
+      "  На второй строке можно указать причину.\n\n"
+      "• сняварн [@username / ID / ответ] — снять 1 варн\n"
+      "• варны [@username / ID / ответ] — посмотреть варны\n"
+      "• поискайди(БЕТА ТЕСТ!) имя/ник — найти профиль и ID по похожему нику/имени"
   )
   bot.reply_to(message, text)
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(
-        re.match(
-            r"^/поискайди(?:@\w+)?(?:\s+.*)?$",
-            m.text.strip(),
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    ),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_who_am_i)
+def handle_who_am_i(message):
+  log_message(message)
+  u = message.from_user
+  if not u:
+    return
+
+  uid_str = str(u.id)
+  with state_lock:
+    user_warns = list(warns_db.get(uid_str, []))
+    prof = dict(profiles_db.get(uid_str, {}))
+
+  role_text = (
+      "Администратор"
+      if (message.chat.type != "private" and is_admin(message.chat.id, u.id))
+      else "Участник"
+  )
+  uname_text = f"@{u.username}" if u.username else "не указан"
+  gender_text = prof.get("пол") or "не указан"
+  age_text = prof.get("возраст") or "не указан"
+
+  bot.reply_to(
+      message,
+      f"🪪 Информация о тебе:\n"
+      f"Имя: {u.first_name or 'без имени'}\n"
+      f"Username: {uname_text}\n"
+      f"ID: {u.id}\n"
+      f"Роль: {role_text}\n"
+      f"Пол: {gender_text}\n"
+      f"Возраст: {age_text}\n"
+      f"Варнов: {len(user_warns)}/3",
+  )
+
+
+@bot.message_handler(content_types=["text"], func=is_cmd_members_list)
+def handle_members_list(message):
+  log_message(message)
+  with state_lock:
+    current_users = list(users_db.values())
+
+  if not current_users:
+    return bot.reply_to(
+        message,
+        "👥 Список участников пока пуст (бот добавляет сюда тех, кто пишет в"
+        " чат после его запуска).",
+    )
+
+  lines = [f"👥 Список участников ({len(current_users)}):"]
+  for idx, info in enumerate(current_users[:30], start=1):
+    uid = info.get("id")
+    fname = info.get("first_name") or "без имени"
+    uname = info.get("username") or ""
+    u_str = f"@{uname}" if uname else "без ника"
+    lines.append(f"{idx}. {fname} ({u_str}) — ID: {uid}")
+
+  if len(current_users) > 30:
+    lines.append(f"...и ещё {len(current_users) - 30} участников.")
+
+  bot.reply_to(message, "\n".join(lines))
+              @bot.message_handler(content_types=["text"], func=is_cmd_warns)
+def handle_warns_list(message):
+  log_message(message)
+  if message.chat.type == "private":
+    return
+
+  first_line = re.sub(
+      r"^/?варны(?:@\w+)?",
+      "",
+      message.text.splitlines()[0].strip(),
+      flags=re.IGNORECASE,
+  ).strip()
+  target_id, target_uname, target_fname = resolve_target_user(
+      message, first_line
+  )
+  if not target_id:
+    target_id = message.from_user.id
+    target_uname = message.from_user.username or ""
+    target_fname = message.from_user.first_name or ""
+
+  mention = format_user_mention(target_id, target_uname, target_fname)
+  with state_lock:
+    items = list(warns_db.get(str(target_id), []))
+
+  if not items:
+    return bot.reply_to(message, f"📌 У {mention} нет варнов (0/3).")
+
+  lines = [f"⚠️ Варны {mention} ({len(items)}/3):"]
+  for idx, w in enumerate(items, start=1):
+    lines.append(f"{idx}. Причина: \"{w.get('reason', 'не указана')}\"")
+  bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(content_types=["text"], func=is_cmd_unwarn)
+def handle_unwarn(message):
+  log_message(message)
+  if message.chat.type == "private":
+    return
+  if not is_admin(message.chat.id, message.from_user.id):
+    return bot.reply_to(message, "❌ Эта команда только для администраторов.")
+
+  first_line = re.sub(
+      r"^/?сняварн(?:@\w+)?",
+      "",
+      message.text.splitlines()[0].strip(),
+      flags=re.IGNORECASE,
+  ).strip()
+  target_id, target_uname, target_fname = resolve_target_user(
+      message, first_line
+  )
+  if not target_id:
+    return bot.reply_to(
+        message, "⚠️ Укажите @username, ID или ответьте на сообщение пользователя."
+    )
+
+  mention = format_user_mention(target_id, target_uname, target_fname)
+  uid_str = str(target_id)
+
+  with state_lock:
+    items = warns_db.get(uid_str, [])
+    if not items:
+      return bot.reply_to(message, f"ℹ️ У {mention} и так нет варнов.")
+    items.pop()
+    if items:
+      warns_db[uid_str] = items
+    else:
+      warns_db.pop(uid_str, None)
+    save_json(WARNS_FILE, warns_db)
+    left_count = len(items)
+
+  bot.reply_to(
+      message, f"✅ Снят 1 варн у {mention}. Осталось варнов: {left_count}/3."
+  )
+
+
+@bot.message_handler(content_types=["text"], func=is_cmd_warn)
+def handle_warn(message):
+  log_message(message)
+  if message.chat.type == "private":
+    return
+  if not is_admin(message.chat.id, message.from_user.id):
+    return bot.reply_to(message, "❌ Эта команда только для администраторов.")
+
+  lines = message.text.splitlines()
+  first_line = re.sub(
+      r"^/?варн(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
+  ).strip()
+  reason = "\n".join(lines[1:]).strip() if len(lines) > 1 else "не указана"
+
+  target_id, target_uname, target_fname = resolve_target_user(
+      message, first_line
+  )
+  if not target_id:
+    return bot.reply_to(
+        message, "⚠️ Укажите @username, ID или ответьте на сообщение пользователя."
+    )
+  if is_owner(message.chat.id, target_id):
+    return bot.reply_to(message, "❌ Нельзя выдать варн владельцу чата.")
+
+  mention = format_user_mention(target_id, target_uname, target_fname)
+  admin_mention = format_user_mention(
+      message.from_user.id, message.from_user.username, message.from_user.first_name
+  )
+  uid_str = str(target_id)
+
+  with state_lock:
+    items = warns_db.get(uid_str, [])
+    items.append(
+        {"reason": reason, "by": message.from_user.id, "ts": int(time.time())}
+    )
+    warns_db[uid_str] = items
+    save_json(WARNS_FILE, warns_db)
+    count = len(items)
+
+  reply_text = (
+      f"⚠️ {mention} получил варн ({count}/3),\n"
+      f"администратор: {admin_mention}\n"
+      f'Причина: "{reason}"'
+  )
+
+  if count >= 3:
+    try:
+      apply_timed_mute(message.chat.id, target_id, mention, 3600, "1 час")
+      with state_lock:
+        warns_db.pop(uid_str, None)
+        save_json(WARNS_FILE, warns_db)
+      reply_text += (
+          "\n🔇 Набрано 3/3 варнов — выдан авто-мут на 1 час, варны обнулены."
+      )
+    except Exception as e:
+      reply_text += f"\n⚠️ Авто-мут не сработал: {e}"
+
+  bot.reply_to(message, reply_text)
+
+
+@bot.message_handler(content_types=["text"], func=is_cmd_find_id)
 def handle_find_id(message):
   log_message(message)
   if message.chat.type == "private":
@@ -350,58 +701,70 @@ def handle_find_id(message):
     return bot.reply_to(message, "❌ Эта команда только для администраторов.")
 
   raw_args = re.sub(
-      r"^/поискайди(?:@\w+)?", "", message.text.strip(), flags=re.IGNORECASE
+      r"^/?поискайди(?:@\w+)?", "", message.text.strip(), flags=re.IGNORECASE
   ).strip()
-  raw_args = raw_args.strip("\"'«»“”")
-  query = clean_name_text(raw_args)
+  raw_args = raw_args.lstrip("@").strip("\"'«»“”")
+  query_name = clean_name_text(raw_args)
+  query_nick = raw_args.lower().strip()
 
-  if not query:
+  if not query_name and not query_nick:
     return bot.reply_to(
         message,
-        "⚠️ Напиши имя после команды. Пример: /поискайди саша\n"
-        f"В базе сейчас записей: {len(users_db)}",
+        "⚠️ Напиши ник или имя после команды. Пример: поискайди саша или"
+        " поискайди @nick\n"
+        f"В списке участников сейчас записей: {len(users_db)}",
     )
 
   with state_lock:
-    current_users = dict(users_db)
+    current_users = list(users_db.values())
 
   matches = []
-  for info in current_users.values():
+  for info in current_users:
     raw_first = info.get("first_name", "")
     cleaned_first = clean_name_text(raw_first)
-    if not cleaned_first:
-      continue
-    if query in cleaned_first:
-      matches.append((info["id"], raw_first, info.get("username", "")))
+    uname_lower = info.get("username_lower", "")
+
+    name_match = bool(query_name and cleaned_first and query_name in cleaned_first)
+    nick_match = bool(query_nick and uname_lower and query_nick in uname_lower)
+
+    if name_match or nick_match:
+      matches.append(info)
 
   if not matches:
     return bot.reply_to(
         message,
-        f'🔍 По имени "{raw_args}" никого не нашёл.\n'
-        f"Записей в базе: {len(current_users)} (бот запоминает тех, кто пишет"
+        f'🔍 В списке участников по запросу "{raw_args}" никого не нашёл.\n'
+        f"Записей в списке: {len(current_users)} (бот запоминает тех, кто пишет"
         " в чат после его запуска).",
     )
 
   if len(matches) == 1:
-    uid, fname, uname = matches[0]
-    u_str = f"@{uname}" if uname else "нет"
+    info = matches[0]
     return bot.reply_to(
         message,
-        f"✅ Найден 1 пользователь:\nИмя: {fname}\nUsername: {u_str}\nID: {uid}",
+        f"✅ Найден 1 пользователь в списке участников:\n"
+        f"{format_user_profile(info['id'], info)}",
     )
 
-  lines = [f'🔎 Найдено совпадений по "{raw_args}": {len(matches)}']
-  for idx, (uid, fname, uname) in enumerate(matches[:20], start=1):
-    u_str = f"@{uname}" if uname else "без юзернейма"
+  lines = [
+      f'🔎 Найдено совпадений в списке участников по "{raw_args}": {len(matches)}'
+  ]
+  for idx, info in enumerate(matches[:10], start=1):
+    uid = info.get("id")
+    fname = info.get("first_name") or "без имени"
+    uname = info.get("username") or ""
+    u_str = f"@{uname}" if uname else "без ника"
     lines.append(f"{idx}. {fname} ({u_str}) — ID: {uid}")
+
+  if len(matches) > 1:
+    first_info = matches[0]
+    lines.append("\nПервый найденный профиль:")
+    lines.append(format_user_profile(first_info["id"], first_info))
+
   bot.reply_to(message, "\n".join(lines))
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(re.match(r"^/мут(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_mute)
 def handle_mute(message):
   log_message(message)
   if message.chat.type == "private":
@@ -411,7 +774,7 @@ def handle_mute(message):
 
   lines = message.text.splitlines()
   first_line = re.sub(
-      r"^/мут(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
+      r"^/?мут(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
   ).strip()
   reason = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
 
@@ -441,28 +804,9 @@ def handle_mute(message):
 
   try:
     if seconds is not None:
-      tg_until = int(time.time()) + min(max(seconds, 30), 366 * 24 * 3600)
-      bot.restrict_chat_member(
-          message.chat.id,
-          target_id,
-          until_date=tg_until,
-          permissions=ChatPermissions(can_send_messages=False),
+      apply_timed_mute(
+          message.chat.id, target_id, target_mention, seconds, duration_text
       )
-      unmute_at = int(time.time()) + seconds
-      with state_lock:
-        active_mutes[:] = [
-            x
-            for x in active_mutes
-            if not (x["chat_id"] == message.chat.id and x["user_id"] == target_id)
-        ]
-        active_mutes.append({
-            "chat_id": message.chat.id,
-            "user_id": target_id,
-            "user_label": target_mention,
-            "unmute_at": unmute_at,
-            "duration_text": duration_text,
-        })
-        save_json(MUTES_FILE, active_mutes)
     else:
       bot.restrict_chat_member(
           message.chat.id,
@@ -479,13 +823,7 @@ def handle_mute(message):
     bot.reply_to(message, f"❌ Ошибка при выдаче мута: {e}")
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(
-        re.match(r"^/размут(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
-    ),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_unmute)
 def handle_unmute(message):
   log_message(message)
   if message.chat.type == "private":
@@ -495,7 +833,7 @@ def handle_unmute(message):
 
   lines = message.text.splitlines()
   first_line = re.sub(
-      r"^/размут(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
+      r"^/?размут(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
   ).strip()
   target_id, target_uname, target_fname = resolve_target_user(
       message, first_line
@@ -524,11 +862,7 @@ def handle_unmute(message):
     bot.reply_to(message, f"❌ Ошибка при снятии мута: {e}")
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(re.match(r"^/бан(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_ban)
 def handle_ban(message):
   log_message(message)
   if message.chat.type == "private":
@@ -538,7 +872,7 @@ def handle_ban(message):
 
   lines = message.text.splitlines()
   first_line = re.sub(
-      r"^/бан(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
+      r"^/?бан(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
   ).strip()
   reason = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
 
@@ -581,13 +915,7 @@ def handle_ban(message):
     bot.reply_to(message, f"❌ Ошибка при бане: {e}")
 
 
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: bool(m.text)
-    and bool(
-        re.match(r"^/разбан(?:\b|@|\s|$)", m.text.strip(), flags=re.IGNORECASE)
-    ),
-)
+@bot.message_handler(content_types=["text"], func=is_cmd_unban)
 def handle_unban(message):
   log_message(message)
   if message.chat.type == "private":
@@ -597,7 +925,7 @@ def handle_unban(message):
 
   lines = message.text.splitlines()
   first_line = re.sub(
-      r"^/разбан(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
+      r"^/?разбан(?:@\w+)?", "", lines[0].strip(), flags=re.IGNORECASE
   ).strip()
   target_id, target_uname, target_fname = resolve_target_user(
       message, first_line
@@ -618,6 +946,32 @@ def handle_unban(message):
     bot.reply_to(message, f"❌ Не удалось разбанить: {e}")
 
 
+@bot.message_handler(content_types=["text"], func=is_cmd_strict_field)
+def handle_strict_field(message):
+  log_message(message)
+  match = STRICT_FIELD_PATTERN.match(message.text.strip())
+  if not match:
+    return
+
+  field_word = match.group(1).lower()
+  raw_value = match.group(2) or ""
+
+  is_ok, cleaned_val, err_text = validate_field_value(field_word, raw_value)
+  if not is_ok:
+    bot.reply_to(message, err_text)
+    return
+
+  uid_str = str(message.from_user.id) if message.from_user else None
+  if uid_str:
+    with state_lock:
+      prof = dict(profiles_db.get(uid_str, {}))
+      prof[field_word] = cleaned_val
+      profiles_db[uid_str] = prof
+      save_json(PROFILES_FILE, profiles_db)
+
+  bot.reply_to(message, f"✅ Значение для «{field_word}» принято: {cleaned_val}")
+
+
 @bot.message_handler(content_types=["text", "photo", "sticker", "voice"])
 def handle_other_messages(message):
   log_message(message)
@@ -626,10 +980,23 @@ def handle_other_messages(message):
 threading.Thread(target=mute_watcher_loop, daemon=True).start()
 print("Бот Mafia/Crocodile запущен!")
 
-while True:
+try:
+  while not stop_event.is_set():
+    try:
+      bot.infinity_polling(
+          skip_pending=True, timeout=30, long_polling_timeout=30
+      )
+    except KeyboardInterrupt:
+      break
+    except Exception as e:
+      if stop_event.is_set():
+        break
+      print(f"[POLLING ERROR] {e}. Перезапуск через 5 секунд...")
+      stop_event.wait(5)
+finally:
+  stop_event.set()
   try:
-    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
-  except Exception as e:
-    print(f"[POLLING ERROR] {e}. Перезапуск через 5 секунд...")
-    time.sleep(5)
-    
+    bot.stop_polling()
+  except Exception:
+    pass
+  print("Бот остановлен.")
